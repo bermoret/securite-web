@@ -58,6 +58,50 @@ CAS = {
     "BASE-01": ({R: "export async function GET() { return Response.json(await prisma.booking.findMany()) }"},
                 {R: "export async function GET() { const s = await getServerSession(); if (!s) return non(); return Response.json(await prisma.booking.findMany()) }"}),
     "BASE-02": ({"lib/k.ts": "const cle = '%s'" % FAUSSE_CLE}, {"lib/k.ts": "const cle = process.env.STRIPE_SECRET_KEY"}),
+    "BASE-03": ({R: "export async function POST(req) { const s = await getServerSession(); const body = await req.json(); await prisma.user.update({ where: { id: s.id }, data: body }) }"},
+                {R: "export async function POST(req) { const s = await getServerSession(); const d = schema.parse(await req.json()); await prisma.user.update({ where: { id: s.id }, data: { name: d.name } }) }"}),
+    "INJ-01": ({"lib/q.ts": "export const f = (id) => db.query(`select * from users where id = ${id}`)"},
+               {"lib/q.ts": "export const f = (id) => db.query('select * from users where id = $1', [id])\nexport const g = (id) => sql`select * from users where id = ${id}`"}),
+    "INJ-02": ({"app/p.tsx": "export default function P({ html }) { return <div dangerouslySetInnerHTML={{ __html: html }} /> }"},
+               {"app/p.tsx": "export default function P({ html }) { return <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} /> }"}),
+    "INJ-03": ({"lib/c.ts": "import { exec } from 'child_process'\nexec(`convert ${name} out.png`)"},
+               {"lib/c.ts": "import { execFile } from 'child_process'\nexecFile('convert', [name, 'out.png'])\nconst m = /a/.exec(name)"}),
+    "INJ-04": ({R: "import fs from 'node:fs'\nimport path from 'node:path'\nexport async function GET(req) { const s = await getServerSession(); const name = req.nextUrl.searchParams.get('name'); return new Response(fs.readFileSync(path.join(DIR, name))) }"},
+               {R: "import fs from 'node:fs'\nimport path from 'node:path'\nexport async function GET(req) { const s = await getServerSession(); const name = path.basename(req.nextUrl.searchParams.get('name')); return new Response(fs.readFileSync(path.join(DIR, name))) }"}),
+    "INJ-05": ({R: "export async function GET(req) { const s = await getServerSession(); const url = req.nextUrl.searchParams.get('url'); const r = await fetch(url); return new Response(r.body) }"},
+               {R: "export async function GET(req) { const s = await getServerSession(); const url = req.nextUrl.searchParams.get('url'); if (!ALLOWED_HOSTS.has(new URL(url).hostname)) return non(); const r = await fetch(url, { redirect: 'error' }); return new Response(r.body) }"}),
+    "INJ-06": ({"app/login/route.ts": "export async function GET(req) { const next = req.nextUrl.searchParams.get('next'); return NextResponse.redirect(new URL(next, req.url)) }"},
+               {"app/login/route.ts": "export async function GET(req) { const n = req.nextUrl.searchParams.get('next') ?? '/'; const next = n.startsWith('/') && !n.startsWith('//') && !n.includes('\\\\') ? n : '/'; return NextResponse.redirect(new URL(next, req.url)) }"}),
+    "SES-01": ({"lib/s.ts": "res.cookies.set('session', jeton, { path: '/' })"},
+               {"lib/s.ts": "res.cookies.set('session', jeton, { httpOnly: true, secure: true, sameSite: 'lax', path: '/' })\nres.cookies.set('theme', 'sombre')"}),
+    "SES-02": ({R: "export async function GET(req) { const s = await getServerSession(); await prisma.post.delete({ where: { id: s.id } }); return ok() }"},
+               {R: "export async function GET(req) { const s = await getServerSession(); const res = ok(); res.cookies.delete('flux'); return res }\nexport async function POST(req) { const s = await getServerSession(); if (req.headers.get('origin') !== SITE) return non(); await prisma.post.delete({ where: { id: s.id } }); return ok() }"}),
+    "UPL-01": ({R: "export async function POST(req) { const s = await getServerSession(); const f = (await req.formData()).get('file'); await put(f.name, f) }"},
+               {R: "export async function POST(req) { const s = await getServerSession(); const f = (await req.formData()).get('file'); if (f.size > MAX_SIZE || f.type !== 'application/pdf') return non(); await put(randomUUID() + '.pdf', f) }"}),
+    "CFG-01": ({"package.json": PG(next="16.5.3"), "next.config.ts": "export default { headers: async () => [{ source: '/(.*)', headers: [{ key: 'Content-Security-Policy', value: \"default-src 'self'; script-src 'self' 'unsafe-inline'\" }] }] }"},
+               {"package.json": PG(next="16.5.3"), "next.config.ts": "export default { headers: async () => [{ source: '/(.*)', headers: [{ key: 'Content-Security-Policy', value: \"default-src 'self'; script-src 'self' 'nonce-abc'; frame-ancestors 'none'\" }, { key: 'X-Content-Type-Options', value: 'nosniff' }, { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' }] }] }"}),
+    "CFG-02": ({R: "export async function GET() { return Response.json({}, { headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Credentials': 'true' } }) }"},
+               {R: "export async function GET() { return Response.json({}, { headers: { 'Access-Control-Allow-Origin': 'https://app.exemple.ch' } }) }"}),
+    "CFG-03": ({"lib/e.ts": "const k = process.env.NEXT_PUBLIC_STRIPE_SECRET_KEY"}, {"lib/e.ts": "const k = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY"}),
+    "ERR-01": ({R: "export async function GET() { try { await f() } catch (e) { return Response.json({ error: e.stack }, { status: 500 }) } }"},
+               {R: "export async function GET() { try { await f() } catch (e) { console.error('[api] token refusé', e); return Response.json({ error: 'server_error' }, { status: 500 }) } }"}),
+    "ERR-02": ({"proxy.ts": "export async function proxy(req) { try { await verifySession(req) } catch (e) { return NextResponse.next() } }"},
+               {"proxy.ts": "export async function proxy(req) { try { await verifySession(req) } catch (e) { return NextResponse.redirect(new URL('/login', req.url)) } }"}),
+    "DEP-01": ({"package.json": PG(next="latest")},
+               {"package.json": json.dumps({"name": "app", "dependencies": {"next": "16.5.3", "@local/ui": "*"}}), "packages/ui/package.json": json.dumps({"name": "@local/ui"}),
+                "package-lock.json": json.dumps({"packages": {"node_modules/next": {"version": "16.5.3"}}}), ".npmrc": "min-release-age=7\n"}),
+    "DEP-02": ({".github/workflows/ci.yml": "on: pull_request_target\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo \"${{ github.event.pull_request.title }}\"\n"},
+               {".github/workflows/ci.yml": "on: pull_request\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - name: ${{ github.event.pull_request.title }}\n        run: npm ci\n"}),
+    "OAU-01": ({"lib/oauth.ts": "export const ok = (client, redirect_uri) => redirect_uri.startsWith(client.base)\nconst g = 'authorization_code'"},
+               {"lib/oauth.ts": "export const ok = (client, redirect_uri) => client.redirectUris.includes(redirect_uri) && redirect_uri.startsWith('https://')\nconst g = 'authorization_code'"}),
+    "IA-01": ({"lib/agent.ts": "import Anthropic from '@anthropic-ai/sdk'\nconst r = await client.messages.create({ model, max_tokens: 1024, system: `Tu es un assistant. Voici la page : ${pageHtml}`, messages })"},
+              {"lib/agent.ts": "import Anthropic from '@anthropic-ai/sdk'\nconst r = await client.messages.create({ model, max_tokens: 1024, system: SYSTEM, messages: [{ role: 'user', content: pageHtml }] })"}),
+    "IA-02": ({"lib/gen.tsx": "import { generateText } from 'ai'\nconst { text } = await generateText({ model, prompt, maxOutputTokens: 500 })\nexport const V = () => <div dangerouslySetInnerHTML={{ __html: text }} />"},
+              {"lib/gen.tsx": "import { generateText } from 'ai'\nconst { text } = await generateText({ model, prompt, maxOutputTokens: 500 })\nexport const V = () => <div>{text}</div>"}),
+    "IA-03": ({"app/api/mcp/route.ts": "import { createMcpHandler } from 'mcp-handler'\nconst handler = createMcpHandler((server) => { server.tool('liste', {}, async () => ({ content: [] })) })\nexport { handler as GET, handler as POST }"},
+              {"app/api/mcp/route.ts": "import { createMcpHandler, withMcpAuth } from 'mcp-handler'\nconst handler = createMcpHandler((server) => { server.tool('liste', {}, async () => ({ content: [] })) })\nconst verifyToken = async (req, token) => verifier(token, { audience: RESOURCE })\nexport const POST = withMcpAuth(handler, verifyToken, { required: true })"}),
+    "IA-04": ({"lib/a.ts": "import OpenAI from 'openai'\nconst r = await client.chat.completions.create({ model, messages })"},
+              {"lib/a.ts": "import OpenAI from 'openai'\nconst r = await client.chat.completions.create({ model, messages, max_tokens: 800 })"}),
 }
 
 
@@ -111,6 +155,24 @@ class Regles(unittest.TestCase):
         b = [("0", "15.5.31"), ("16.0.0", "16.5.2")]
         for v, attendu in (("15.5.29", "15.5.31"), ("15.5.31", None), ("16.5.0", "16.5.2"), ("16.5.3", None), ("14.2.0", "15.5.31")):
             self.assertEqual(controle.sous_plancher(v, b), attendu, v)
+
+    def test_action_serveur_sans_garde(self):
+        t = "'use server'\nexport async function supprimer(id) { await prisma.post.delete({ where: { id } }) }"
+        self.assertIn("BASE-01", {i["regle"] for i in indices({"app/actions.ts": t})})
+        self.assertNotIn("BASE-01", {i["regle"] for i in indices({"app/actions.ts": t.replace("{ await", "{ await requireUser(); await")})})
+
+    def test_env_suivi_par_git(self):
+        self.assertIn("BASE-02", {i["regle"] for i in indices({".env.production": "A=1", "lib/a.ts": "export const a = 1"})})
+        self.assertNotIn("BASE-02", {i["regle"] for i in indices({".env.example": "A=", "lib/a.ts": "export const a = 1"})})
+
+    def test_porte_de_developpement(self):
+        x = indices({"lib/dev.ts": "export const dev = (env) => env.AUTH_DEV_EMAIL"})
+        self.assertIn("ERR-02", {i["regle"] for i in x})
+
+    def test_json_ld(self):
+        t = "export const L = ({ d }) => <script type='application/ld+json' dangerouslySetInnerHTML={{ __html: JSON.stringify(d)%s }} />"
+        self.assertIn("INJ-02", {i["regle"] for i in indices({"app/l.tsx": t % ""})})
+        self.assertNotIn("INJ-02", {i["regle"] for i in indices({"app/l.tsx": t % ".replace(/</g, '\\\\u003c')"})})
 
     def test_leger_sans_absences(self):
         self.assertNotIn("absence", {i["niveau"] for i in indices(CAS["ATK-20"][0], "app/api/signup/route.ts")})

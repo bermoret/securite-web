@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """securite-web : relève dans un ou plusieurs dossiers de code les indices de
-20 attaques connues et de 2 portes ouvertes courantes, avec fichier:ligne.
+20 attaques connues, des failles classiques du web (injection, session, envoi de
+fichier, configuration, dépendances) et de celles des apps à IA, avec fichier:ligne.
 
 Usage :
     python3 controle.py <dossier> [<dossier> ...] [--regle ATK-08,ATK-13]
@@ -47,6 +48,28 @@ REGLES = [
     ("ATK-20", "Identifiant cloné en Unicode"),
     ("BASE-01", "Route qui touche aux données sans contrôle d'accès"),
     ("BASE-02", "Secret écrit dans le code ou valeur de repli publique"),
+    ("BASE-03", "Champs reçus écrits tels quels (affectation de masse)"),
+    ("INJ-01", "Injection SQL"),
+    ("INJ-02", "Script injecté dans la page (XSS)"),
+    ("INJ-03", "Commande système construite avec une entrée"),
+    ("INJ-04", "Fichier lu ou écrit hors du dossier prévu (traversée de chemin)"),
+    ("INJ-05", "Requête du serveur vers une adresse choisie par l'appelant (SSRF)"),
+    ("INJ-06", "Redirection ouverte"),
+    ("SES-01", "Cookie de session mal posé, jeton rangé dans le navigateur"),
+    ("SES-02", "Action déclenchée depuis un autre site (CSRF)"),
+    ("UPL-01", "Fichier reçu sans borne ni contrôle"),
+    ("CFG-01", "En-têtes de sécurité et CSP"),
+    ("CFG-02", "CORS trop large"),
+    ("CFG-03", "Secret envoyé au navigateur"),
+    ("ERR-01", "Erreur bavarde, secret dans les journaux"),
+    ("ERR-02", "Contrôle qui laisse passer quand il échoue, porte de développement"),
+    ("DEP-01", "Chaîne d'approvisionnement (paquets)"),
+    ("DEP-02", "GitHub Actions détournées"),
+    ("OAU-01", "OAuth : state, PKCE, adresse de retour"),
+    ("IA-01", "Injection de prompt vers un outil qui agit"),
+    ("IA-02", "Sortie du modèle exécutée ou affichée brute"),
+    ("IA-03", "Serveur MCP : jeton, audience, enregistrement"),
+    ("IA-04", "Appels de modèle sans plafond"),
 ]
 NOMS = dict(REGLES)
 
@@ -72,6 +95,8 @@ IGNORES = {"node_modules", ".git", ".next", "dist", "build", "out", "coverage", 
 EXT_JS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".astro")
 EXT = EXT_JS + (".py", ".sql", ".prisma", ".graphql", ".toml", ".yml", ".yaml", ".conf")
 NOMS_UTILES = {"package.json", "vercel.json", "Dockerfile", "Caddyfile", "Procfile"}
+VERROUS = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "npm-shrinkwrap.json")
+REGLAGES_PAQUETS = (".npmrc", "pnpm-workspace.yaml", ".yarnrc.yml", "bunfig.toml", "renovate.json", "renovate.json5", ".renovaterc", ".renovaterc.json", "dependabot.yml", "dependabot.yaml", "package.json")
 TESTS = re.compile(r"(^|/)(design[_-](?:handoff|proposal)[^/]*|tests?|__tests__|e2e|spec|fixtures?|mocks?|examples?|docs)(/|$)|\.(test|spec|stories)\.", re.I)
 OUTILS = re.compile(r"(^|/)(scripts?|seeds?|tools?|bin)(/|$)|(^|/)(prisma/)?seed", re.I)
 SECRET = r"(?:secret|token|passw(?:or)?d|signature|hmac|digest|api_?key|apikey|otp|csrf|nonce|sig)"
@@ -209,7 +234,8 @@ class Projet:
             t = self.textes[chemin]
             ligne = t.count("\n", 0, pos) + 1
             extrait = t.split("\n")[ligne - 1].strip()[:140]
-            extrait = re.sub(r"(['\"`])([A-Za-z0-9_\-+/=.]{24,})\1", r"\1***\1", extrait)
+            extrait = re.sub(r"(['\"`])([A-Za-z0-9_\-+/=.]{24,})\1",
+                             lambda g: g[0] if re.fullmatch(r"[A-Za-z]+(?:[-_.][A-Za-z]+)*", g[2]) else "%s***%s" % (g[1], g[1]), extrait)
             if regle == "BASE-02":
                 extrait = re.sub(r"(['\"`])[^'\"`]{4,}\1", r"\1***\1", extrait)
         cle = (regle, chemin, ligne, message)
@@ -563,6 +589,551 @@ def controler(p):
                 continue
             p.note("BASE-02", "à confirmer", c, m.start(), "%s a une valeur de repli lisible dans le code : si la variable manque, tout le monde la connaît" % m[1])
 
+    if p.seulement is None:
+        for c in p.tous:
+            b = os.path.basename(c)
+            if re.fullmatch(r"\.env(?:\.(?:local|production|prod|development|dev|staging|preview))?", b) and not TESTS.search(c):
+                p.note("BASE-02", "sûr", c, None, "fichier %s suivi par git : ses valeurs sont dans l'historique, à révoquer" % b)
+
+    classiques(p, routes, garde, donnees, limite)
+
+
+# Ce qu'une requête apporte : le point de départ de presque toutes les injections.
+REQ = r"(?:searchParams|req(?:uest)?\.(?:query|body|params|nextUrl|url|headers)|\.json\(\)|formData|\bparams\b|\bquery\b|\bbody\b|\binput\b|\bpayload\b|\bargs\b)"
+CLIENT = re.compile(r"^\s*['\"]use client['\"]")
+CONSTANTE = r"\s*(?:[A-Z][A-Z0-9_]*|['\"][^'\"]*['\"]|\d+)\s*"
+
+
+def premier_argument(a):
+    return a[1:].lstrip() if a else ""
+
+
+def decoupe(t, separateurs):
+    """Découpe t aux séparateurs de premier niveau, hors chaînes et parenthèses."""
+    morceaux, prof, i, debut, guillemet = [], 0, 0, 0, ""
+    while i < len(t):
+        ch = t[i]
+        if guillemet:
+            if ch == "\\":
+                i += 1
+            elif t.startswith(guillemet, i):
+                i += len(guillemet) - 1
+                guillemet = ""
+        elif ch in "'\"`":
+            guillemet = ch * 3 if t.startswith(ch * 3, i) else ch
+            i += len(guillemet) - 1
+        elif ch in "([{":
+            prof += 1
+        elif ch in ")]}":
+            prof -= 1
+        elif ch in separateurs and prof == 0:
+            morceaux.append(t[debut:i])
+            debut = i + 1
+        i += 1
+    morceaux.append(t[debut:])
+    return [x.strip() for x in morceaux]
+
+
+def argument_entier(a):
+    """Premier argument d'un appel, jusqu'à la virgule de premier niveau."""
+    return decoupe(a[1:-1] if a.endswith(")") else a[1:], ",")[0]
+
+
+LITTERAL = r"""(?:[rRbBuU]{0,2})(?:\"\"\"(?:\\.|[^\\])*?\"\"\"|'''(?:\\.|[^\\])*?'''|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')"""
+
+
+def fragment_du_depot(x):
+    """Vrai pour un morceau de requête qui ne peut pas venir d'un appelant : constante,
+    fonction appelée avec des littéraux, liste de points d'interrogation."""
+    x = x.strip()
+    if not x or re.fullmatch(r"[A-Z_][A-Z0-9_]*|\d+|(?:%s\s*)+" % LITTERAL, x):
+        return True
+    if re.search(r"['\"]\?['\"]|placeholder|qmarks?|\bmarks\b|\bbinds?\b|\btrous\b|\bpoints\b", x):
+        return True
+    if re.fullmatch(r"[\w.]+\(\s*len\([\w.\[\]]+\)\s*\)", x):
+        return True  # une fonction qui ne reçoit qu'un nombre rend des points d'interrogation
+    return bool(re.fullmatch(r"[\w.]+\(\s*(?:(?:%s|[A-Z_][A-Z0-9_]*|\d+)\s*,?\s*)*\)" % LITTERAL, x))
+
+
+def sql_python(arg):
+    """Morceaux variables d'une requête SQL assemblée en Python (f-string, %, format, +)."""
+    if re.match(r"[rR]?[fF][rR]?['\"]", arg):
+        return [b for b in re.findall(r"(?<!\{)\{([^{}]+)\}(?!\})", arg) if not fragment_du_depot(b.split("!")[0].split(":")[0])]
+    if not re.match(LITTERAL, arg):
+        return []
+    f = re.match(r"((?:%s\s*)+)\.\s*format\s*\((.*)\)\s*$" % LITTERAL, arg, re.S)
+    operandes = decoupe(f[2], ",") if f else decoupe(arg, "+%")[1:]
+    variables = []
+    for o in operandes:
+        dedans = decoupe(o[1:-1], ",") if o.startswith("(") and o.endswith(")") else [o]
+        variables += [x for x in dedans if not fragment_du_depot(x)]
+    return variables
+
+
+def classiques(p, routes, garde, donnees, limite):
+    """Injection, session, fichiers, configuration, dépendances, OAuth, IA et MCP."""
+    S, J = p.surface, p.js
+    serveur = {c: t for c, t in J.items() if not CLIENT.search(t)}
+    tout = "\n".join(p.textes.values())
+    py = "\n".join(p.py.values())
+
+    # BASE-01, suite : une action serveur est une route publique
+    for c, t in serveur.items():
+        if not re.match(r"\s*['\"]use server['\"]", t) or garde.search(t) or not re.search(donnees, t):
+            continue
+        S["BASE-01"] = True
+        m = re.search(r"export\s+(?:async\s+)?function\s+\w+|export\s+const\s+\w+\s*=\s*async", t)
+        p.note("BASE-01", "à confirmer", c, m.start() if m else 0, "action serveur qui touche aux données sans contrôle d'accès visible : elle s'appelle sans passer par la page")
+
+    # BASE-03
+    S["BASE-03"] = bool(re.search(donnees, p.code))
+    recu = r"(?:body|json|payload|input|data|req\.body|request\.body|await\s+req(?:uest)?\.json\(\)|Object\.fromEntries\([^)]*\))"
+    for c, t in serveur.items():
+        for m in re.finditer(r"\.(?:create|update|upsert|insert|updateMany|createMany|values|set|findOneAndUpdate|updateOne|findByIdAndUpdate)\s*\(", t):
+            a = appel(t, m.start(), 400)
+            direct = re.match(r"\(\s*(?:[\w.]+\s*,\s*)?(?:\{\s*(?:where\s*:[^,]+,\s*)?data\s*:\s*)?%s\s*[,})]" % recu, a)
+            etale = re.search(r"\{\s*\.\.\.\s*%s\s*[,}]" % recu, a)
+            if not (direct or etale):
+                continue
+            brut = re.search(r"req(?:uest)?\.body|await\s+req(?:uest)?\.json\(\)|fromEntries", a)
+            if not brut and re.search(r"safeParse|\.parse\(|\.strict\(|\.pick\(|allow(?:ed)?(?:Fields|Keys)|z\.object|valibot|yup\.", t):
+                continue
+            if not brut and not re.search(r"\.json\(\)|req\.body|formData|request\.body", t):
+                continue
+            p.note("BASE-03", "à confirmer", c, m.start(), "champs reçus écrits tels quels : un champ rôle, prix ou propriétaire passerait avec")
+        for m in re.finditer(r"Object\.assign\(\s*[\w.]+\s*,\s*(?:req\.body|body|payload|input)\s*\)", t):
+            p.note("BASE-03", "à confirmer", c, m.start(), "objet en base complété par tout ce que la requête apporte")
+
+    # INJ-01
+    S["INJ-01"] = bool(re.search(donnees + r"|\bpg\b|mysql|sqlite|postgres", p.code)) or bool(p.sql)
+    mot_sql = r"\b(?:select\b[^`]*\bfrom|insert\s+into|update\b[^`]*\bset|delete\s+from|where|order\s+by)\b"
+    for c, t in serveur.items():
+        if OUTILS.search(c):
+            continue  # scripts lancés à la main par l'équipe
+        for m in re.finditer(r"\.(?:query|execute|run|all|get|prepare|unsafe|raw|\$queryRawUnsafe|\$executeRawUnsafe)\s*\(", t):
+            arg = premier_argument(appel(t, m.start(), 1500))
+            gab = re.match(r"`(?:\\.|[^`\\])*`", arg)
+            if gab and "${" in gab[0] and re.search(mot_sql, gab[0], re.I):
+                trous = re.findall(r"\$\{([^}]*)\}", gab[0])
+                if all(fragment_du_depot(x) for x in trous):
+                    continue
+                p.note("INJ-01", "sûr" if any(re.search(REQ, x) for x in trous) else "à confirmer", c, m.start(),
+                       "requête SQL assemblée avec une variable : la passer en paramètre")
+            elif re.match(r"(['\"])(?:(?!\1).)*\1\s*\+", arg) and re.search(mot_sql.replace("[^`]*", "[^'\"]*"), arg[:300], re.I):
+                p.note("INJ-01", "à confirmer", c, m.start(), "requête SQL concaténée : passer les valeurs en paramètres")
+        for m in re.finditer(r"\$(?:queryRawUnsafe|executeRawUnsafe)\s*\(|\bsql\.(?:raw|unsafe)\s*\(|\bknex\.raw\s*\(|\bdb\.unsafe\s*\(", t):
+            if re.search(r"(^|/)(?:schema|migrations?|drizzle)(/|\.)", c):
+                continue  # schéma et migrations : des constantes du dépôt
+            arg = premier_argument(appel(t, m.start(), 600))
+            if re.match(r"(['\"`])[^'\"`$]*\1\s*[,)]", arg) or re.fullmatch(r"[A-Z][A-Z0-9_]*\s*\)", arg):
+                continue
+            p.note("INJ-01", "à confirmer", c, m.start(), "requête brute, hors des paramètres : d'où vient la chaîne ?")
+    for c, t in p.py.items():
+        if OUTILS.search(c):
+            continue
+        for m in re.finditer(r"\.execute(?:many|script)?\s*\(", t):
+            variables = sql_python(argument_entier(appel(t, m.start(), 3000)))
+            if variables:
+                p.note("INJ-01", "à confirmer", c, m.start(), "requête SQL assemblée en Python avec une variable : passer les valeurs en paramètres")
+
+    # INJ-02
+    S["INJ-02"] = bool(J)
+    assaini = r"sanitiz|purify|DOMPurify|escapeHtml|escape_html|xss\(|assaini|nettoy"
+    for c, t in J.items():
+        for m in re.finditer(r"dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*([^}\n]{0,200})", t):
+            v = m[1].strip()
+            if re.fullmatch(r"(['\"`])[^$]*\1,?", v) or re.fullmatch(r"[A-Z][A-Z0-9_]*,?", v) or re.search(assaini, v, re.I):
+                continue
+            if (re.match(r"['\"`]", v) and "${" not in v and v.count(v[0]) == 1) or re.fullmatch(r"JSON\.stringify\(\s*[A-Z][A-Z0-9_]*\s*\),?", v):
+                continue  # chaîne du dépôt sur plusieurs lignes, ou constante
+            balise = t[max(0, m.start() - 200):m.start()].rsplit("<", 1)[-1]
+            if "JSON.stringify" in v or "ld+json" in balise:
+                if not re.search(r"u003c|replace\(\s*/<", p.code):
+                    p.note("INJ-02", "à confirmer", c, m.start(), "JSON écrit dans une balise script : un </script> dans une valeur en sort, échapper <")
+                continue
+            if re.match(r"style\b", balise):
+                p.note("INJ-02", "à confirmer", c, m.start(), "CSS écrit dans une balise style : une valeur venue d'une saisie en sortirait par </style>")
+                continue
+            p.note("INJ-02", "à confirmer", c, m.start(), "HTML injecté dans la page : d'où vient-il, est-il assaini ?" if not re.search(assaini, t, re.I)
+                   else "HTML injecté dans la page : vérifier que cette valeur passe bien par l'assainissement")
+        for m in re.finditer(r"\.(?:innerHTML|outerHTML)\s*\+?=\s*(?!\s*(?:['\"`]{2}|null))|\.insertAdjacentHTML\s*\(|\bdocument\.write(?:ln)?\s*\(|\bv-html\s*=|\{@html\s|\bset:html\s*=", t):
+            suite = t[m.end():m.end() + 120]
+            if re.match(r"\s*(['\"`])[^'\"`$<>]*\1\s*[;\n]", suite) or re.search(assaini, suite, re.I):
+                continue
+            p.note("INJ-02", "à confirmer", c, m.start(), "HTML écrit dans la page sans passer par le moteur de rendu : d'où vient-il ?")
+        for m in re.finditer(r"\brehypeRaw\b|allowDangerousHtml\s*:\s*true|\bhtml\s*:\s*true\s*[,}][^\n]{0,80}(?:linkify|typographer)|skipHtml\s*:\s*false", t):
+            p.note("INJ-02", "à confirmer", c, m.start(), "HTML brut accepté dans du markdown : qui écrit ce markdown ?")
+
+    # INJ-03
+    S["INJ-03"] = bool(re.search(r"child_process|\bexeca\b|shelljs", p.code)) or bool(re.search(r"\bsubprocess\b|os\.system", py))
+    for c, t in serveur.items():
+        if not re.search(r"child_process|\bexeca\b|shelljs", t):
+            continue
+        for m in re.finditer(r"(?<![\w.$])(?:exec|execSync)\s*\(", t):
+            arg = premier_argument(appel(t, m.start(), 600))
+            if re.match(r"(['\"])(?:(?!\1).)*\1\s*[,)]", arg) or re.match(r"`[^`$]*`\s*[,)]", arg):
+                continue
+            p.note("INJ-03", "sûr" if re.match(r"`[^`]*\$\{[^}]*" + REQ, arg) else "à confirmer", c, m.start(),
+                   "commande passée à un shell avec une variable : execFile et une liste d'arguments")
+        for m in re.finditer(r"\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(", t):
+            if re.search(r"shell\s*:\s*true", appel(t, m.start(), 600)):
+                p.note("INJ-03", "à confirmer", c, m.start(), "shell: true : les arguments redeviennent une ligne de commande")
+    p.cherche("INJ-03", "à confirmer", r"\bos\.(?:system|popen)\s*\(\s*(?!['\"][^'\"\n]*['\"]\s*\))|subprocess\.\w+\([^)\n]*shell\s*=\s*True", "commande passée à un shell en Python : liste d'arguments, shell=False", ou=p.py)
+
+    # INJ-04
+    S["INJ-04"] = bool(re.search(r"node:fs|['\"]fs(?:/promises)?['\"]|sendFile", p.code)) or bool(re.search(r"\bopen\s*\(|send_file", py))
+    for c, t in serveur.items():
+        if OUTILS.search(c) or not re.search(r"node:fs|['\"]fs(?:/promises)?['\"]|sendFile|createReadStream", t):
+            continue
+        if not re.search(r"searchParams|req(?:uest)?\.|\bparams\b|formData|\.json\(\)", t):
+            continue
+        if re.search(r"\.startsWith\(|basename\(|\.includes\(\s*['\"]\.\.['\"]\s*\)|\^\[\\w|\[a-z0-9|isAbsolute\(|relative\(", t):
+            continue
+        for m in re.finditer(r"\bpath\.(?:join|resolve)\s*\(|\bjoin\s*\(|\bresolve\s*\(", t):
+            a = appel(t, m.start(), 300)
+            morceaux = [x.strip() for x in a[1:-1].split(",")]
+            if any(re.search(r"params|searchParams|query|body|\breq\b|request|filename|fileName|\bslug\b|\bname\b|\bkey\b|\bid\b|\bfile\b|\bnom\b|chemin", x) and not re.fullmatch(CONSTANTE, x) for x in morceaux[1:]):
+                p.note("INJ-04", "à confirmer", c, m.start(), "chemin construit avec une valeur reçue : « .. » sort du dossier (resolve, puis vérifier le préfixe)")
+    for c, t in list(serveur.items()) + list(p.py.items()):
+        for m in re.finditer(r"\.extractall\s*\(|\.extractAllTo\s*\(|\bunzipper\.Extract\s*\(|\bextract\s*\(\s*\w+\s*,\s*\{\s*dir\s*:", t):
+            p.note("INJ-04", "à confirmer", c, m.start(), "archive extraite : un nom d'entrée en ../ écrit hors du dossier (zip slip)")
+    p.cherche("INJ-04", "à confirmer", r"\bopen\s*\(\s*(?:os\.path\.join\([^)\n]*(?:request|filename|name)|f['\"][^'\"\n]*\{[^}\n]*(?:request|filename|name))|send_file\s*\(\s*(?!['\"])[^)\n]*request", "fichier ouvert avec un nom reçu, en Python : « .. » sort du dossier", ou=p.py)
+
+    # INJ-05
+    S["INJ-05"] = bool(re.search(r"\bfetch\b|\baxios\b|\bgot\s*\(|undici", "\n".join(serveur.values()))) or bool(re.search(r"\brequests\.|\bhttpx\.|urlopen", py))
+    borne_hote = r"ALLOW|allow(?:ed)?Hosts?|permis|autoris|\.hostname\b|\.host\b\s*[!=]|isPrivate|ipaddr|ssrf|\.origin\s*[!=]==|\.origin\b[^\n]{0,40}(?:includes|has)\("
+    for c, t in serveur.items():
+        if OUTILS.search(c):
+            continue
+        for m in re.finditer(r"(?<![\w.$])(?:fetch|axios(?:\.(?:get|post|put|request))?|got(?:\.\w+)?)\s*\(\s*(?:new URL\(\s*)?([A-Za-z_$][\w$]*)((?:\.\w+)*)\s*[,)]", t):
+            v, suite = m[1], m[2]
+            direct = v in ("args", "input", "body", "payload", "params", "query") and suite
+            src = re.search(r"(?:const|let|var)\s+(?:\{[^}=]*\b%s\b[^}=]*\}|%s)\s*(?::[^=\n]+)?=\s*([^\n;]*)" % (re.escape(v), re.escape(v)), t)
+            if not direct and not (src and re.search(r"searchParams|\.json\(\)|formData|req(?:uest)?\.(?:query|body|nextUrl|url)|\bbody\b|\binput\b|\bpayload\b|\bargs\b|\bparams\b", src[1])):
+                continue
+            if re.search(borne_hote, t):
+                continue
+            p.note("INJ-05", "à confirmer", c, m.start(), "adresse prise dans la requête puis appelée par le serveur : liste d'hôtes, pas d'adresse privée, pas de redirection suivie")
+    for c, t in p.textes.items():
+        if re.search(r"(^|/)next\.config\.\w+$", c):
+            for m in re.finditer(r"hostname\s*:\s*['\"]\*\*?['\"]", t):
+                p.note("INJ-05", "à confirmer", c, m.start(), "optimiseur d'images ouvert à tous les hôtes : le serveur va chercher n'importe quelle adresse")
+            for m in re.finditer(r"dangerouslyAllowSVG\s*:\s*true", t):
+                p.note("INJ-02", "à confirmer", c, m.start(), "SVG servi par l'optimiseur d'images : un SVG porte du script (contentSecurityPolicy et contentDispositionType)")
+    p.cherche("INJ-05", "à confirmer", r"\b(?:requests|httpx)\.(?:get|post|put|head|request)\s*\(\s*(?:request\.|\w*url\w*\s*[,)])|urlopen\s*\(\s*(?!['\"])", "adresse appelée par le serveur en Python : d'où vient-elle ?", ou=p.py,
+              sauf=lambda t, m: not re.search(r"request\.(?:args|form|json|GET|POST|query_params|data)", t))
+
+    # INJ-06
+    cle = r"(?:next|redirect\w*|return\w*|callback\w*|continue|dest\w*|url|to|from|suite|retour|back)"
+    S["INJ-06"] = False
+    for c, t in J.items():
+        m = re.search(r"(?:searchParams|query|params|sp)\s*\.\s*get\(\s*['\"]%s['\"]\s*\)|\b(?:query|searchParams)\.(?:next|redirect\w*|returnTo|returnUrl|callbackUrl)\b" % cle, t)
+        if not m or not re.search(r"\bredirect\s*\(|\.redirect\s*\(|location\.(?:href|assign|replace)|window\.location\s*=|router\.(?:push|replace)\s*\(", t):
+            continue
+        S["INJ-06"] = True
+        if re.search(r"\b\w*(?:safe|sanitiz|valid|clean|interne|sure?|local)\w*(?:Next|Redirect|Return|Path|Url|Chemin|Retour)\w*\s*\(|\b(?:safe|sur|interne)\w*\s*\(", t, re.I):
+            continue
+        lectures = list(re.finditer(r"(?:searchParams|query|params|sp)\s*\.\s*get\(\s*['\"]%s['\"]\s*\)" % cle, t))
+        confie = lambda g: (lambda f: bool(f) and f[1] not in ("redirect", "push", "replace", "assign", "URL", "String", "decodeURIComponent"))(
+            re.search(r"\b(\w+)\(\s*(?:[^()]*,\s*)?(?:\w+\.)*$", t[max(0, g.start() - 120):g.start()].replace("nextUrl.", "").replace("url.", "")))
+        if lectures and all(confie(g) for g in lectures):
+            continue  # la valeur part dans une fonction nommée : la relire là-bas
+        barre = re.search(r"startsWith\(\s*['\"]/['\"]\s*\)|\^\\?/", t)
+        double = re.search(r"startsWith\(\s*['\"]//['\"]\s*\)|['\"]//['\"]|\\\\\\\\|\[/\\\\\]|\(\?!\\?/\)|\(\?!\[/\\\\\]\)|\.origin\s*[!=]==|\.host\s*[!=]==", t)
+        if not barre and not double:
+            p.note("INJ-06", "à confirmer", c, m.start(), "adresse de retour prise dans l'URL sans contrôle : redirection vers un autre site")
+        elif barre and not double:
+            p.note("INJ-06", "à confirmer", c, m.start(), "seule la barre initiale est vérifiée : //autre-site.ch et /\\autre-site.ch passent")
+
+    # SES-01
+    S["SES-01"] = bool(re.search(r"cookies\(\)|\.cookies\.set|res\.cookie\(|Set-Cookie|setCookie", p.code))
+    for c, t in J.items():
+        if CLIENT.search(t) or re.search(r"\blocalStorage\b", t):
+            for m in re.finditer(r"(?:localStorage|sessionStorage)\.setItem\(\s*['\"`][^'\"`]*(?:token|jwt|session|access|refresh|auth|secret)[^'\"`]*['\"`]", t, re.I):
+                p.note("SES-01", "à confirmer", c, m.start(), "jeton rangé dans le stockage du navigateur : tout script de la page le lit")
+        if CLIENT.search(t):
+            continue
+        for m in re.finditer(r"\.cookies\.set\s*\(|cookies\(\)\s*\)?\s*\.set\s*\(|\b(?:cookieStore|jar|store)\.set\s*\(|\bres(?:ponse)?\.cookie\s*\(|\bsetCookie\s*\(", t):
+            a = appel(t, m.start(), 700)
+            nom = re.match(r"\(\s*(?:\w+\s*,\s*)?(?:\{\s*name\s*:\s*)?(['\"`]?)([\w.$-]+)", a)
+            if not nom or ("cookie" not in t.lower()):
+                continue
+            if re.match(r"\(\s*name\s*,\s*value\b", a) or re.search(r"req(?:uest)?\.cookies\.set\s*\($", t[max(0, m.start() - 8):m.end()]):
+                continue  # adaptateur qui recopie les cookies d'une bibliothèque : ses réglages sont ailleurs
+            if nom[1] and not re.search(r"sess|token|auth|sid\b|jwt|admin|access|refresh|login|user|state|verifier|nonce", nom[2], re.I):
+                continue
+            if re.search(r"maxAge\s*:\s*0\b|expires\s*:\s*new Date\(\s*0\s*\)", a):
+                continue
+            ou_lire = a if re.search(r"httpOnly|sameSite", a) else (t if re.search(r"\.\.\.\s*\w+|,\s*[A-Za-z_]\w*\s*\)$", a) else a)
+            manque = [k for k, r_ in (("httpOnly", r"httpOnly\s*:\s*true|httpOnly\s*[,}]"), ("secure", r"\bsecure\s*[:,}]"), ("sameSite", r"sameSite\s*[:,}]")) if not re.search(r_, ou_lire)]
+            if manque:
+                p.note("SES-01", "à confirmer", c, m.start(), "cookie posé sans %s" % ", ".join(manque))
+            if re.search(r"sameSite\s*:\s*['\"]none['\"]", ou_lire, re.I):
+                p.note("SES-01", "à confirmer", c, m.start(), "SameSite=None : le cookie part avec les requêtes des autres sites")
+        for m in re.finditer(r"['\"`]set-cookie['\"`]\s*[,:]\s*[`'\"]([^\n]{0,300})", t, re.I):
+            v = m[1]
+            if re.search(r"sess|token|auth|sid|jwt|admin", v, re.I) and "Max-Age=0" not in v:
+                manque = [k for k in ("HttpOnly", "Secure", "SameSite") if k.lower() not in v.lower()]
+                if manque:
+                    p.note("SES-01", "à confirmer", c, m.start(), "cookie posé à la main sans %s" % ", ".join(manque))
+
+    # SES-02
+    S["SES-02"] = bool(routes)
+    ecrit = r"\.(?:insert|update|delete|upsert|create|createMany|updateMany|deleteMany|destroy|remove|save)\s*\(|\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from)\b"
+    for c, t in routes.items():
+        m = re.search(r"export\s+(?:async\s+)?function\s+GET\b|export\s+const\s+GET\b", t)
+        if not m or re.search(r"cron|webhook|callback|oauth|unsubscribe|desabonn|verif|confirm|logout|deconnexion|tracking|pixel", c, re.I):
+            continue
+        fin = re.search(r"\nexport\s", t[m.end():])
+        corps = t[m.end():m.end() + fin.start()] if fin else t[m.end():]
+        for w in re.finditer(ecrit, corps, re.I):
+            if re.search(r"(?:[cC]ookies(?:\(\))?\)?|[sS]earchParams|[hH]eaders|[pP]arams|Map|Set|cache|url|form|store|jar)\s*$", corps[max(0, w.start() - 24):w.start()]):
+                continue
+            p.note("SES-02", "à confirmer", c, m.end() + w.start(), "un GET qui écrit : un lien, une image ou un préchargement suffit à le déclencher")
+            break
+    if p.seulement is None and re.search(r"\bcookies\s*\(", p.code) and any(re.search(r"export\s+(?:async\s+)?(?:function|const)\s+(?:POST|PUT|PATCH|DELETE)\b", t) for t in routes.values()):
+        if not re.search(r"['\"]origin['\"]|csrf|sec-fetch-site|sameSite\s*:\s*['\"]strict['\"]", p.code, re.I):
+            p.note("SES-02", "absence", None, None, "routes d'écriture sous cookie sans contrôle d'Origin ni jeton : SameSite=Lax ne couvre ni un sous-domaine voisin ni un GET qui écrit")
+    for c, t in p.textes.items():
+        if re.search(r"(^|/)next\.config\.\w+$", c):
+            for m in re.finditer(r"allowedOrigins\s*:\s*\[[^\]]*['\"]\*", t):
+                p.note("SES-02", "à confirmer", c, m.start(), "actions serveur ouvertes à des origines génériques")
+
+    # UPL-01
+    S["UPL-01"] = False
+    for c, t in serveur.items():
+        m = re.search(r"\.get(?:All)?\(\s*['\"]\w*(?:file|fichier|image|upload|document|photo|avatar|piece|pdf|attachment|logo|contrat)\w*['\"]\s*\)|instanceof\s+(?:File|Blob)\b|\bmulter\s*\(|\bformidable\s*\(|\bbusboy\s*\(", t, re.I)
+        if not m or not re.search(r"formData\s*\(|FormData\b|multer|formidable|busboy|multipart", t):
+            continue
+        S["UPL-01"] = True
+        if not re.search(r"\.size\b|maxFileSize|fileSize|limits\s*:|MAX_\w*(?:SIZE|BYTES|OCTETS|TAILLE)|content-length|byteLength|\.length\s*>", t, re.I):
+            p.note("UPL-01", "à confirmer", c, m.start(), "fichier reçu sans taille bornée dans ce fichier")
+        if not re.search(r"\.type\b|mime|magic|file-type|fileTypeFrom|%PDF|allowed\w*Types|ACCEPT|\.endsWith\(|extension|signature|octets", t, re.I):
+            p.note("UPL-01", "à confirmer", c, m.start(), "fichier reçu sans contrôle de type : lire les premiers octets, pas le type annoncé")
+        n = re.search(r"(?:path\.join|\bjoin|\bput|\bupload|writeFile|pathname\s*[:=]|key\s*[:=])[^\n]{0,100}\.name\b", t)
+        if n and not re.search(r"basename\(|replace\(\s*/\[\^|slugify|sanitize|randomUUID", t):
+            p.note("UPL-01", "à confirmer", c, n.start(), "nom fourni par l'appelant repris dans le chemin ou la clé de stockage")
+    p.cherche("UPL-01", "à confirmer", r"addRandomSuffix\s*:\s*false", "fichier public à l'adresse devinable")
+
+    # CFG-01
+    web = p.a("next", "react", "vue", "svelte", "astro", "express", "hono", "fastify", "@remix-run/node", "nuxt", "@sveltejs/kit")
+    S["CFG-01"] = bool(web)
+    if web:
+        if not re.search(r"content-security-policy", tout, re.I):
+            p.note("CFG-01", "absence", None, None, "aucune Content-Security-Policy dans le code (posée par l'hébergeur ?)")
+        for c, t in p.textes.items():
+            for m in re.finditer(r"script-src(?:-elem)?\b[^;\n]{0,300}", t):
+                seg, voisin = m[0], t[max(0, m.start() - 300):m.end() + 300]
+                if "'unsafe-inline'" in seg and not re.search(r"nonce|strict-dynamic|sha(?:256|384|512)-", voisin):
+                    p.note("CFG-01", "à confirmer", c, m.start(), "script-src accepte les scripts en ligne sans nonce : la CSP n'arrête plus une injection")
+                if "'unsafe-eval'" in seg and not re.search(r"\bdev\b|development|NODE_ENV|isDev", voisin):
+                    p.note("CFG-01", "à confirmer", c, m.start(), "script-src accepte eval en production")
+        if not re.search(r"frame-ancestors|x-frame-options", tout, re.I):
+            p.note("CFG-01", "absence", None, None, "ni frame-ancestors ni X-Frame-Options : la page s'affiche dans le cadre d'un autre site")
+        if not re.search(r"x-content-type-options", tout, re.I):
+            p.note("CFG-01", "absence", None, None, "X-Content-Type-Options: nosniff absent")
+        if not re.search(r"referrer-policy", tout, re.I):
+            p.note("CFG-01", "absence", None, None, "Referrer-Policy absente : l'adresse complète des pages part vers les sites liés")
+    p.cherche("CFG-01", "à confirmer", r"productionBrowserSourceMaps\s*:\s*true", "code source complet servi au navigateur en production", ou=p.textes)
+
+    # CFG-02
+    S["CFG-02"] = bool(re.search(r"access-control-allow|\bcors\s*\(", tout, re.I))
+    for c, t in p.textes.items():
+        if OUTILS.search(c):
+            continue
+        identifiants = re.search(r"access-control-allow-credentials['\"]?\s*(?:,\s*['\"]?value['\"]?\s*)?[,:]\s*['\"`]?true|credentials\s*:\s*true", t, re.I)
+        for m in re.finditer(r"access-control-allow-origin['\"]?\s*(?:,\s*['\"]?value['\"]?\s*)?[,:]\s*(['\"`])\*\1", t, re.I):
+            p.note("CFG-02", "sûr" if identifiants else "à confirmer", c, m.start(),
+                   "CORS ouvert à tous les sites avec les identifiants" if identifiants else "CORS ouvert à tous les sites : la réponse ne doit rien porter de personnel")
+        for m in re.finditer(r"access-control-allow-origin['\"]?\s*[,:]\s*(?:req(?:uest)?\.headers\.get\(\s*['\"]origin['\"]\s*\)|\w*[Oo]rigin\w*\s*(?:\?\?|\|\||[,)}]))", t, re.I):
+            if not re.search(r"ALLOW|allowed|autoris|permis|\.includes\(|\.has\(|===", t[max(0, m.start() - 800):m.end() + 200]):
+                p.note("CFG-02", "à confirmer", c, m.start(), "origine de l'appelant recopiée dans la réponse : une liste fermée est attendue")
+        if re.search(r"from\s+['\"](?:cors|@fastify/cors|hono/cors|@elysiajs/cors)['\"]|require\(\s*['\"]cors['\"]", t):
+            for m in re.finditer(r"\bcors\s*\(\s*\)|\borigin\s*:\s*true\b|\borigin\s*:\s*['\"]\*['\"]", t):
+                p.note("CFG-02", "sûr" if identifiants else "à confirmer", c, m.start(), "CORS ouvert à toutes les origines" + (" avec les identifiants" if identifiants else ""))
+
+    # CFG-03
+    S["CFG-03"] = bool(re.search(r"\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|GATSBY)_", tout))
+    public = r"\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|GATSBY)_\w*(?:SECRET|PRIVATE|SERVICE_ROLE|PASSWORD|PASSWD|TOKEN|API_KEY|APIKEY)\w*"
+    public_admis = r"PUBLISHABLE|ANON|PUBLIC_KEY|SITE_?KEY|POSTHOG|SENTRY|MAPS|MAPBOX|FIREBASE|ALGOLIA_SEARCH|TURNSTILE|RECAPTCHA|TOKEN_URL|TOKEN_ENDPOINT"
+    vus = set()
+    for c, t in p.textes.items():
+        for m in re.finditer(public, t):
+            if re.search(public_admis, m[0]) or m[0] in vus:
+                continue
+            vus.add(m[0])
+            p.note("CFG-03", "sûr" if re.search(r"SECRET|PRIVATE|SERVICE_ROLE|PASSWORD|PASSWD", m[0]) else "à confirmer", c, m.start(),
+                   "%s : une variable à préfixe public part dans le code envoyé au navigateur" % m[0])
+    for c, t in J.items():
+        if CLIENT.search(t):
+            m = re.search(r"SERVICE_ROLE|service_role|supabaseAdmin\b|createAdminClient", t)
+            if m:
+                p.note("CFG-03", "sûr", c, m.start(), "clé de service utilisée dans un composant client")
+
+    # ERR-01
+    S["ERR-01"] = bool(J or p.py)
+    for c, t in serveur.items():
+        if OUTILS.search(c):
+            continue
+        for m in re.finditer(r"(?:Response\.json|NextResponse\.json|\.json|\.send|new (?:Next)?Response)\s*\(", t):
+            a = appel(t, m.start(), 400)
+            x = re.search(r"\b(?:err|error|e|ex|erreur|cause)\s*\??\.\s*(stack|message)\b|String\(\s*(?:err|error|e|erreur)\s*\)|\$\{\s*(?:err|error|e|erreur)\s*\}", a)
+            if x and x[1] != "stack" and re.search(r"instanceof\s+(?!Error\b)\w+", t[max(0, m.start() - 160):m.start()]):
+                continue  # erreur du domaine, écrite pour l'appelant
+            if x:
+                p.note("ERR-01", "sûr" if x[1] == "stack" else "à confirmer", c, m.start(), "détail d'une erreur interne renvoyé à l'appelant : message générique dehors, détail dans les journaux")
+        for m in re.finditer(r"console\.(?:log|info|debug|warn|error)\s*\(", t):
+            a = appel(t, m.start(), 400)
+            code = re.sub(r"(['\"])(?:\\.|(?!\1).)*\1", "''", a)
+            code = re.sub(r"`((?:\\.|[^`\\])*)`", lambda g: " ".join(re.findall(r"\$\{([^}]*)\}", g[1])), code)
+            if re.search(r"\b(?:password|passwd|motDePasse|secret|token|authorization|cookie|apiKey|api_key|clientSecret|accessToken|refreshToken|idToken)\b(?!\s*[.]\s*length)", code, re.I) \
+                    or re.search(r"\b(?:req|request)\.(?:headers|body)\b(?!\.get)|\bprocess\.env\b\s*[,)]", code):
+                p.note("ERR-01", "à confirmer", c, m.start(), "secret ou corps de requête possible dans les journaux")
+    p.cherche("ERR-01", "à confirmer", r"traceback\.format_exc\(\)|\.run\([^)\n]*debug\s*=\s*True|^DEBUG\s*=\s*True", "trace ou mode debug en Python : à couper en production", ou=p.py, drap=re.M)
+
+    # ERR-02
+    S["ERR-02"] = bool(serveur)
+    portes = set()
+    for c, t in serveur.items():
+        for m in re.finditer(r"catch\s*(?:\([^)]*\))?\s*\{\s*(?:return\s+(?:true\b|next\(\)|NextResponse\.next\(\)|\{\s*(?:ok|allowed|success)\s*:\s*true)|next\(\)\s*;?\s*\})", t):
+            if re.search(r"auth|session|verif|token|permission|allow|guard|garde|limit|signature|proxy|middleware|acces|access", t[max(0, m.start() - 900):m.start()] + c, re.I):
+                p.note("ERR-02", "sûr", c, m.start(), "le contrôle laisse passer quand il échoue : refuser par défaut")
+        for m in re.finditer(r"\b(?:process\.env|env|ENV)\s*(?:\.|\[\s*['\"])((?:SKIP|DISABLE|BYPASS|NO|IGNORE)_\w*(?:AUTH|CHECK|VERIF|CSRF|SIGNATURE|GUARD|LOGIN|SECURITY)\w*|\w*(?:AUTH_DEV|DEV_AUTH|DEV_LOGIN|DEV_USER|DEV_EMAIL|FAKE_USER|FAKE_AUTH|MOCK_USER|MOCK_AUTH|E2E_BYPASS|E2E_USER|TEST_USER|AUTH_BYPASS|BYPASS_AUTH|IMPERSONAT)\w*)", t):
+            if m[1] not in portes:
+                portes.add(m[1])
+                p.note("ERR-02", "à confirmer", c, m.start(), "%s : porte de développement, que se passe-t-il si la variable existe en production ?" % m[1])
+
+    # DEP-01
+    paquets = [c for c in p.tous if os.path.basename(c) == "package.json" and not TESTS.search(c)]
+    S["DEP-01"] = bool(paquets)
+    if paquets and p.seulement is None:
+        racines = sorted(paquets, key=len)
+        if not any(os.path.basename(c) in VERROUS for c in p.tous):
+            p.note("DEP-01", "sûr", racines[0], 0, "aucun fichier de verrouillage suivi : chaque installation peut tirer d'autres versions")
+        delai = any(re.search(r"min-release-age|minimum-?release-?age|minimumReleaseAge|npmMinimalAgeGate|cooldown\s*:", lire(p.racine, c) or "", re.I)
+                    for c in p.tous if os.path.basename(c) in REGLAGES_PAQUETS)
+        if not delai:
+            p.note("DEP-01", "absence", None, None, "aucun délai avant d'installer une version tout juste publiée (min-release-age, minimumReleaseAge, cooldown)")
+        lus = {}
+        for c in paquets:
+            try:
+                pk = json.loads(p.textes.get(c) or "{}")
+            except ValueError:
+                continue
+            if isinstance(pk, dict):
+                lus[c] = pk
+        locaux = {str(pk.get("name")) for pk in lus.values()}
+        for c, pk in lus.items():
+            t = p.textes[c]
+            for bloc in ("dependencies", "devDependencies", "optionalDependencies"):
+                for nom, v in (pk.get(bloc) or {}).items() if isinstance(pk.get(bloc), dict) else ():
+                    if nom not in locaux and re.match(r"^(?:\*|latest|next|x)$|^(?:git\+|git:|github:|https?:)", str(v)):
+                        p.note("DEP-01", "à confirmer", c, max(0, t.find('"%s"' % nom)), "%s : version libre ou tirée hors du registre" % nom)
+            for k, v in (pk.get("scripts") or {}).items() if isinstance(pk.get("scripts"), dict) else ():
+                if k in ("preinstall", "install", "postinstall", "prepare") and re.search(r"\bcurl\b|\bwget\b|\|\s*(?:sh|bash)\b|node\s+-e|base64", str(v)):
+                    p.note("DEP-01", "à confirmer", c, max(0, t.find('"%s"' % k)), "script %s qui télécharge ou exécute à l'installation" % k)
+    for c, t in p.textes.items():
+        if re.search(r"(^|/)\.github/workflows/|(^|/)Dockerfile$|\.gitlab-ci\.ya?ml$", c):
+            for m in re.finditer(r"(?m)\bnpm\s+(?:install|i)\s*(?:$|&&|\\|--(?!global|package-lock-only)[\w-]+\s*(?:$|&&))", t):
+                p.note("DEP-01", "à confirmer", c, m.start(), "npm install en intégration continue : npm ci installe le verrou tel quel")
+
+    # DEP-02
+    flux = {c: t for c, t in p.textes.items() if re.search(r"(^|/)\.github/workflows/[^/]+\.ya?ml$", c)}
+    S["DEP-02"] = bool(flux)
+    for c, t in flux.items():
+        m = re.search(r"\bpull_request_target\b", t)
+        if m:
+            code_pr = re.search(r"ref\s*:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)|refs/pull/|github\.head_ref", t)
+            p.note("DEP-02", "sûr" if code_pr else "à confirmer", c, m.start(),
+                   "pull_request_target récupère le code de la PR : il tourne avec les secrets du dépôt" if code_pr else "pull_request_target : ne jamais y lancer le code de la PR")
+        for m in re.finditer(r"\$\{\{\s*github\.(?:event\.(?:issue|pull_request|comment|review|review_comment|discussion|head_commit|commits|workflow_run)[\w.\[\]*]*\.(?:title|body|message|name|email|label|ref|head_ref|default_branch)|head_ref)\s*\}\}", t):
+            cles = re.findall(r"(?m)^\s*(?:-\s+)?([\w-]+)\s*:", t[:m.start()])
+            if cles and cles[-1] in ("run", "script"):
+                p.note("DEP-02", "sûr", c, m.start(), "texte écrit par un tiers recopié dans un script : passer par une variable d'environnement")
+        tierces = sorted({m[1] for m in re.finditer(r"uses\s*:\s*['\"]?((?!actions/|github/|\./)[\w.-]+/[\w./-]+)@(?![0-9a-f]{40}\b)[\w.-]+", t)})
+        if tierces:
+            m = re.search(r"uses\s*:\s*['\"]?" + re.escape(tierces[0]), t)
+            p.note("DEP-02", "à confirmer", c, m.start(), "%d action(s) tierce(s) suivie(s) par étiquette, pas par empreinte de commit : %s" % (len(tierces), ", ".join(tierces[:4])))
+        if re.search(r"permissions\s*:\s*write-all", t):
+            p.note("DEP-02", "sûr", c, re.search(r"permissions\s*:\s*write-all", t).start(), "jeton avec tous les droits d'écriture")
+        elif not re.search(r"(?m)^\s*permissions\s*:", t):
+            p.note("DEP-02", "à confirmer", c, 0, "aucun bloc permissions : le jeton garde les droits par défaut du dépôt")
+        for m in re.finditer(r"\becho\b[^\n]*\$\{\{\s*secrets\.", t):
+            p.note("DEP-02", "à confirmer", c, m.start(), "secret écrit dans une commande : il peut finir dans les journaux")
+
+    # OAU-01
+    oauth = {c: t for c, t in serveur.items() if re.search(r"redirect_uri|code_verifier|code_challenge|response_type|authorization_code", t)}
+    code_oauth = "\n".join(oauth.values())
+    S["OAU-01"] = bool(oauth)
+    for c, t in oauth.items():
+        for m in re.finditer(r"\bredirect_?[uU]ri\b\s*\??\.\s*(?:startsWith|includes|endsWith|match|indexOf|search)\s*\(\s*([^)\n]{0,60})", t):
+            if re.match(r"['\"`](?:https?:|/)", m[1].strip()) or re.search(r"localhost|127\.0\.0\.1", m[1]):
+                continue
+            p.note("OAU-01", "à confirmer", c, m.start(), "adresse de retour comparée en partie : comparaison exacte avec la valeur enregistrée")
+        if re.search(r"searchParams\.get\(\s*['\"]code['\"]\s*\)", t) and not re.search(r"\bstate\b", t):
+            p.note("OAU-01", "à confirmer", c, re.search(r"searchParams\.get\(\s*['\"]code['\"]\s*\)", t).start(), "retour OAuth lu sans vérifier state")
+        for m in re.finditer(r"['\"]plain['\"]", t):
+            if "code_challenge" in t:
+                p.note("OAU-01", "à confirmer", c, m.start(), "PKCE « plain » accepté : S256 seulement")
+    if oauth and p.seulement is None:
+        if re.search(r"response_type['\"]?\s*[:=,]\s*['\"]?code\b|response_type=code", code_oauth):
+            if not re.search(r"\bstate\b", code_oauth):
+                p.note("OAU-01", "absence", None, None, "demande d'autorisation sans paramètre state")
+            if not re.search(r"code_challenge", code_oauth):
+                p.note("OAU-01", "absence", None, None, "demande d'autorisation sans PKCE (code_challenge)")
+        if re.search(r"grant_type", code_oauth) and re.search(r"code_challenge", code_oauth) and not re.search(r"S256", code_oauth):
+            p.note("OAU-01", "absence", None, None, "PKCE sans S256")
+
+    # IA-01, IA-02, IA-04
+    modele = r"@anthropic-ai/sdk|anthropic\.messages|\bopenai\b|\bgenerateText\b|\bstreamText\b|\bgenerateObject\b|ChatOpenAI|ChatAnthropic|messages\.create|chat\.completions|responses\.create|from\s+['\"]ai['\"]|api\.anthropic\.com|api\.openai\.com|import anthropic"
+    ia = {c: t for c, t in list(serveur.items()) + list(p.py.items()) if re.search(modele, t)}
+    S["IA-01"] = S["IA-02"] = S["IA-04"] = bool(ia) or p.a("@anthropic-ai/sdk", "openai", "ai", "langchain", "@langchain/core", "llamaindex", "@google/generative-ai")
+    for c, t in ia.items():
+        for m in re.finditer(r"\bsystem\s*[:=]\s*`[^`]*\$\{([^}]*)\}", t):
+            if not re.fullmatch(CONSTANTE, m[1]):
+                p.note("IA-01", "à confirmer", c, m.start(), "variable dans le prompt système : un texte venu d'ailleurs (page, email, document, saisie) y devient une consigne")
+        outils = re.search(r"\btools\s*:\s*[\[{\w]", t)
+        effet = re.search(r"(?:name|description)\s*:\s*['\"`][^'\"`\n]{0,80}(?:send|delete|remove|create|update|write|pay|transfer|exec|run_|email|post_|envo[iy]|supprim|cré[eé]|modifi|pai)", t, re.I)
+        if outils and effet and not re.search(r"confirm|approv|needsApproval|human|validation", t, re.I):
+            p.note("IA-01", "à confirmer", c, outils.start(), "le modèle peut appeler un outil qui agit, sans confirmation visible dans ce fichier")
+        for m in re.finditer(r"dangerouslySetInnerHTML|(?<![\w.$])eval\s*\(|new Function\s*\(|\.unsafe\s*\(|(?<![\w.$])exec(?:Sync)?\s*\(", t):
+            p.note("IA-02", "à confirmer", c, m.start(), "sortie de modèle et exécution ou HTML brut dans le même fichier : une sortie de modèle se traite comme une saisie")
+        for m in re.finditer(r"(?:messages\.create|chat\.completions\.create|responses\.create|\bgenerateText|\bstreamText|\bgenerateObject|\bstreamObject)\s*\(", t):
+            a = appel(t, m.start(), 6000)
+            if not re.search(r"max_?(?:output_?|completion_?)?tokens|maxOutputTokens|maxTokens", a, re.I) and not re.search(r"\.\.\.\w+", a) and not re.fullmatch(r"\(\s*\w+\s*\)", a):
+                p.note("IA-04", "à confirmer", c, m.start(), "appel de modèle sans plafond de sortie")
+        m = re.search(r"while\s*\(\s*true\s*\)|for\s*\(\s*;\s*;\s*\)", t)
+        if m and not re.search(r"max\w*(?:Steps|Turns|Iter|Tours|Rounds)|MAX_\w*(?:STEPS|TURNS|ITER|TOURS|ROUNDS)|stopWhen|stepCountIs", t):
+            p.note("IA-04", "à confirmer", c, m.start(), "boucle d'agent sans nombre de tours borné")
+        if (c in routes or re.match(r"\s*['\"]use server['\"]", t)) and not re.search(limite, t, re.I) and not re.search(r"budget|quota|credit|crédit|plafond", t, re.I):
+            p.note("IA-04", "à confirmer", c, 0, "route qui appelle un modèle sans limite ni budget par utilisateur visible ici")
+    if ia and p.seulement is None and p.a("react-markdown", "marked", "markdown-it", "streamdown", "remark") and not re.search(r"img-src", tout):
+        p.note("IA-02", "absence", None, None, "du markdown de modèle est rendu et aucune CSP ne borne img-src : une image vers un autre site emporte des données dans son adresse")
+
+    # IA-03
+    mcp = {c: t for c, t in list(serveur.items()) + list(p.py.items()) if re.search(r"@modelcontextprotocol/sdk|mcp-handler|\bMcpServer\b|\bFastMCP\b|createMcpHandler|['\"]tools/(?:call|list)['\"]", t)}
+    S["IA-03"] = bool(mcp) or p.a("@modelcontextprotocol/sdk", "mcp-handler", "fastmcp")
+    if mcp:
+        code_mcp = "\n".join(mcp.values())
+        premier = sorted(mcp)[0]
+        if not re.search(r"authorization|bearer|withMcpAuth|verifyToken|authInfo|\bauth\s*=|TokenVerifier|requireAuth|session", code_mcp, re.I):
+            p.note("IA-03", "à confirmer", premier, 0, "serveur MCP sans jeton vérifié visible : tout outil est appelable par qui connaît l'adresse")
+        elif p.seulement is None and not re.search(r"\baud(?:ience)?\b|\bresource\b", code_mcp + code_oauth):
+            p.note("IA-03", "absence", None, None, "rien ne vérifie que le jeton reçu a été émis pour ce serveur (audience, RFC 8707)")
+        for c, t in mcp.items():
+            for m in re.finditer(r"(?<![\w.$])fetch\s*\(", t):
+                a = appel(t, m.start(), 700)
+                if re.search(r"[Aa]uthorization['\"]?\s*:\s*(?:req(?:uest)?\.headers\.get\(\s*['\"]authorization|headers\(\)\.get\(\s*['\"]authorization|authHeader\b|\w*[iI]ncoming\w*|`Bearer \$\{\s*(?:authInfo|extra\.authInfo)\.token)", a):
+                    p.note("IA-03", "sûr", c, m.start(), "jeton reçu du client MCP renvoyé à un autre service : ce service ne sait plus pour qui il agit")
+    for c, t in serveur.items():
+        if re.search(r"(^|/)register/route\.[jt]s$", c) and re.search(r"redirect_uris", t):
+            S["IA-03"] = True
+            ici = re.search(r"redirect_uris", t).start()
+            if not re.search(limite, t, re.I) and not re.search(r"limit|quota|plafond|MAX_|\.hit\(", t):
+                p.note("IA-03", "à confirmer", c, ici, "enregistrement de client ouvert à tous sans limite visible ici")
+            if not re.search(r"https|localhost|127\.0\.0\.1|loopback|protocol", t):
+                p.note("IA-03", "à confirmer", c, ici, "redirect_uris acceptées sans contrôle de schéma visible ici (https ou boucle locale) : suivre la fonction appelée")
+
 
 def alphabet(atome):
     try:
@@ -639,7 +1210,7 @@ def rendre(p, regles, maxi):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Repérage de 20 attaques connues et de 2 portes ouvertes dans du code web.")
+    ap = argparse.ArgumentParser(description="Repérage de 20 attaques connues, des failles classiques du web et de celles des apps à IA.")
     ap.add_argument("dossiers", nargs="*")
     ap.add_argument("--regle", help="limiter à ces règles, séparées par des virgules")
     ap.add_argument("--fichiers", nargs="+", help="ne montrer que les indices de ces fichiers")
