@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+# Les résultats d'un contrôle restent privés
+indices*.md
+rapport*.md
+*.json.out
