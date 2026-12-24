@@ -1058,6 +1058,14 @@ def classiques(p, routes, garde, donnees, limite):
             p.note("DEP-02", "sûr", c, re.search(r"permissions\s*:\s*write-all", t).start(), "jeton avec tous les droits d'écriture")
         elif not re.search(r"(?m)^\s*permissions\s*:", t):
             p.note("DEP-02", "à confirmer", c, 0, "aucun bloc permissions : le jeton garde les droits par défaut du dépôt")
+        if re.search(r"(?m)^\s*(?:-\s*)?pull_request\s*:|^on\s*:.*\bpull_request\b(?!_)|^\s*-\s*pull_request\s*$", t) \
+                and not re.search(r"(?m)^\s*if\s*:[^\n]*github\.event_name", t.split("steps:", 1)[0]):
+            m = re.search(r"(?m)^\s*contents\s*:\s*write\b", t)
+            if m:
+                p.note("DEP-02", "à confirmer", c, m.start(), "jeton d'écriture donné aussi aux pull requests : le code de la branche peut pousser")
+            m = re.search(r"\$\{\{\s*secrets\.(?!GITHUB_TOKEN\b)\w+", t)
+            if m:
+                p.note("DEP-02", "à confirmer", c, m.start(), "secret donné à un workflow lancé sur pull request : le code de la branche peut le lire")
         for m in re.finditer(r"\becho\b[^\n]*\$\{\{\s*secrets\.", t):
             p.note("DEP-02", "à confirmer", c, m.start(), "secret écrit dans une commande : il peut finir dans les journaux")
 
