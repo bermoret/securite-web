@@ -169,6 +169,13 @@ class Regles(unittest.TestCase):
         x = indices({"lib/dev.ts": "export const dev = (env) => env.AUTH_DEV_EMAIL"})
         self.assertIn("ERR-02", {i["regle"] for i in x})
 
+    def test_droits_donnes_aux_pr(self):
+        t = "on:\n  push:\n  pull_request:\npermissions:\n  contents: %s\njobs:\n  a:\n    env:\n      T: ${{ secrets.%s }}\n    steps:\n      - run: npm ci\n"
+        n = lambda *v: sum(i["regle"] == "DEP-02" for i in indices({".github/workflows/a.yml": t % v}))
+        self.assertEqual(n("write", "DEPLOY_KEY"), 2)
+        self.assertEqual(n("read", "GITHUB_TOKEN"), 0)
+        self.assertEqual(sum(i["regle"] == "DEP-02" for i in indices({".github/workflows/a.yml": (t % ("write", "K")).replace("  pull_request:\n", "")})), 0)
+
     def test_json_ld(self):
         t = "export const L = ({ d }) => <script type='application/ld+json' dangerouslySetInnerHTML={{ __html: JSON.stringify(d)%s }} />"
         self.assertIn("INJ-02", {i["regle"] for i in indices({"app/l.tsx": t % ""})})

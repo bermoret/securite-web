@@ -238,9 +238,9 @@ En 2025 et 2026, les paquets piégés ont été retirés du registre en quelques
 **Écarter.** `*` sur un paquet du même dépôt (workspace). Une mise à jour de sécurité urgente passe avant le délai : c'est l'exception à nommer.
 
 ## DEP-02 · GitHub Actions
-**Prouver.** Pour chaque workflow : quel événement le lance, quel code il exécute, quels secrets il voit.
-**Corriger.** `pull_request` plutôt que `pull_request_target` ; si ce dernier est nécessaire, ne jamais récupérer ni lancer le code de la PR. `permissions: contents: read` en tête, élargi par job. Actions tierces épinglées par empreinte de commit complète. Un titre de PR, un nom de branche ou un message de commit passent par `env:`, jamais par `${{ }}` dans un `run`.
-**Écarter.** Les actions `actions/*` et `github/*` suivies par étiquette : durcissement.
+**Prouver.** Pour chaque workflow : quel événement le lance, quel code il exécute, quels secrets il voit. Un workflow lancé sur `pull_request` exécute le code de la branche : reçoit-il un jeton d'écriture, ou un secret ?
+**Corriger.** `pull_request` plutôt que `pull_request_target` ; si ce dernier est nécessaire, ne jamais récupérer ni lancer le code de la PR. `permissions: contents: read` en tête, élargi par job. Si un workflow sert à la fois aux PR et à la branche principale, deux jobs : lecture seule et sans secret pour les PR, écriture pour l'autre. Actions tierces épinglées par empreinte de commit complète. Un titre de PR, un nom de branche ou un message de commit passent par `env:`, jamais par `${{ }}` dans un `run`.
+**Écarter.** Les actions `actions/*` et `github/*` suivies par étiquette : durcissement. Une PR venue d'un fork ne reçoit ni secret ni jeton d'écriture : le risque restant vient des comptes qui peuvent pousser une branche.
 
 ## OAU-01 · OAuth
 **Prouver.** Côté client : `state` créé, rangé, puis comparé au retour ? PKCE `S256` ? `nonce` vérifié dans le jeton d'identité ? Côté serveur d'autorisation : adresse de retour comparée exactement à celle enregistrée ? Code à usage unique, court, lié au client et au défi PKCE ? Jeton de rafraîchissement tourné à chaque usage pour un client public ?
