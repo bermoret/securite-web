@@ -1,5 +1,20 @@
 # Règle par règle : prouver, corriger, écarter
 
+## Sommaire
+
+- Les 20 attaques : ATK-01 à ATK-20
+- Les portes ouvertes : BASE-01 route ouverte, BASE-02 secret dans le code, BASE-03 champs reçus écrits tels quels
+- Injection : INJ-01 SQL, INJ-02 XSS, INJ-03 commande, INJ-04 chemin de fichier, INJ-05 SSRF, INJ-06 redirection
+- Session : SES-01 cookie, SES-02 CSRF
+- Fichiers : UPL-01
+- Configuration : CFG-01 en-têtes et CSP, CFG-02 CORS, CFG-03 secret côté navigateur
+- Erreurs : ERR-01 erreur bavarde, ERR-02 contrôle qui laisse passer
+- Dépendances : DEP-01 paquets, DEP-02 GitHub Actions
+- OAuth : OAU-01
+- IA et MCP : IA-01 à IA-04, dans `ia-mcp.md`
+- Les règles et l'OWASP Top 10 de 2025
+- Sources
+
 Les bornes de version ont été relevées le 23.12.2026. Elles vieillissent : `npm audit` fait foi.
 
 ## ATK-01 · Rapid Reset (HTTP/2)
@@ -123,9 +138,141 @@ Connexion : même durée que le compte existe ou non (comparer à un hash leurre
 **Corriger.** Révoquer d'abord, puis sortir du code. Réécrire l'historique ne remplace pas la révocation.
 **Écarter.** Un mot de passe de seed local que la production ne lance jamais.
 
+## BASE-03 · Champs reçus écrits tels quels
+Le formulaire n'envoie que `nom` et `email`, mais rien n'empêche d'ajouter `role: "admin"` ou `ownerId` à la requête.
+**Prouver.** L'objet écrit en base vient-il tout droit de `req.json()` ou de `formData` ? Quels champs de la table ne doivent jamais venir de l'appelant (rôle, propriétaire, prix, statut, crédits) ?
+**Corriger.**
+```ts
+const d = Schema.strict().parse(await req.json())
+await db.update(users).set({ name: d.name, phone: d.phone }).where(eq(users.id, session.userId))
+```
+**Écarter.** Un objet déjà réduit par un schéma strict, écrit dans une table sans champ sensible.
+
+## INJ-01 · Injection SQL
+**Prouver.** Remonte chaque variable du texte de la requête jusqu'à sa source. Une valeur d'appelant dans le texte est un écart. Un nom de table écrit par l'équipe n'en est pas un.
+**Corriger.** Paramètres (`$1`, `?`, gabarit étiqueté `sql` de la bibliothèque). Un tri ou une colonne choisis par l'appelant passent par une liste fermée :
+```ts
+const TRIS = { date: 'created_at', nom: 'name' } as const
+const colonne = TRIS[tri as keyof typeof TRIS] ?? 'created_at'
+```
+**Écarter.** Un gabarit étiqueté (`` sql`… ${v}` ``) est paramétré. Des points d'interrogation générés d'après un nombre, une fonction du dépôt appelée avec des littéraux, une constante en majuscules.
+
+## INJ-02 · Script injecté dans la page (XSS)
+**Prouver.** D'où vient le HTML injecté : du dépôt, de la base, d'un modèle, d'un appelant ? Passe-t-il par un assainissement, et lequel ? Un `href` ou un `src` reçu accepte-t-il `javascript:` ?
+**Corriger.** Laisser le moteur de rendu échapper. S'il faut du HTML : DOMPurify côté navigateur, `sanitize-html` côté serveur, avec une liste de balises. Du JSON dans une balise `<script>` : `JSON.stringify(d).replace(/</g, '\\u003c')`. Un lien reçu : `new URL(v).protocol` dans `['http:', 'https:']`. La CSP à nonce est le second rempart, pas le premier.
+**Écarter.** Une chaîne du dépôt, un script de thème écrit par l'équipe, du CSS généré depuis une configuration que seul le code remplit.
+
+## INJ-03 · Commande système
+**Corriger.** `execFile('convert', [entree, sortie])` : pas de shell, donc pas de `;` ni de `$()`. Valider l'argument (un nom de fichier ne commence pas par `-`). En Python, une liste et `shell=False`.
+**Écarter.** Une commande entièrement écrite dans le dépôt, un script d'outillage lancé à la main.
+
+## INJ-04 · Fichier hors du dossier prévu
+**Prouver.** Le nom vient-il de l'URL, d'un champ, d'un nom de fichier envoyé, d'une entrée d'archive ?
+**Corriger.**
+```ts
+const cible = path.resolve(DOSSIER, nom)
+if (!cible.startsWith(DOSSIER + path.sep)) return refus()
+```
+Pour une archive : vérifier chaque entrée de la même façon avant d'écrire, et borner la taille décompressée.
+**Écarter.** Un identifiant validé par une regex stricte (`^[a-z0-9-]+$`) ou cherché en base avant de toucher au disque.
+
+## INJ-05 · SSRF
+Le serveur voit ce que l'appelant ne voit pas : le réseau interne, les métadonnées du cloud (`169.254.169.254`), `localhost`.
+**Prouver.** L'adresse appelée vient-elle d'un paramètre, d'un champ en base rempli par un utilisateur, d'un document de métadonnées, d'un webhook configurable ? La redirection est-elle suivie ?
+**Corriger.** Liste fermée d'hôtes quand c'est possible. Sinon : `https` seulement, résoudre le nom, refuser les plages privées, de boucle et de lien local (IPv4 et IPv6), `redirect: 'error'`, délai et taille bornés. L'optimiseur d'images de Next.js : `remotePatterns` précis, jamais `**`.
+**Écarter.** Une adresse construite sur un hôte fixe, dont seul le chemin varie et est encodé.
+
+## INJ-06 · Redirection ouverte
+**Prouver.** Essaie mentalement `//autre.ch`, `/\autre.ch`, `https:autre.ch`, `/%2F%2Fautre.ch` contre le contrôle écrit.
+**Corriger.**
+```ts
+export function cheminSur(v: string | null) {
+  return v && /^\/(?![/\\])/.test(v) && !/[\r\n]/.test(v) ? v : '/'
+}
+```
+**Écarter.** La valeur passe par une fonction nommée du dépôt : relis cette fonction, puis compte l'indice comme conforme ou non.
+
+## SES-01 · Cookie de session, jeton dans le navigateur
+**Corriger.** `httpOnly: true, secure: true, sameSite: 'lax', path: '/'`, préfixe `__Host-` si le cookie ne sert qu'à un hôte. Durée bornée, session révocable côté serveur. Un jeton en `localStorage` se lit par n'importe quel script de la page : préférer le cookie.
+**Écarter.** Un cookie de préférence (thème, langue). Un cookie posé sans `secure` par un chemin qui ne tourne qu'en local, si les conditions qui le ferment en production sont prouvées. Un adaptateur qui recopie les cookies d'une bibliothèque d'authentification : vérifier les réglages de la bibliothèque.
+
+## SES-02 · CSRF
+Les actions serveur de Next.js comparent déjà `Origin` et `Host`. Les routes écrites à la main ne le font pas.
+**Prouver.** Un GET écrit-il ? Les routes POST, PUT, PATCH, DELETE qui lisent le cookie de session vérifient-elles `Origin` ? Quel est le `SameSite` du cookie ?
+**Corriger.** Écritures hors GET. Sur une route maison : refuser si `Origin` est présent et différent de l'origine du site. `SameSite=Lax` couvre le cas courant, pas un sous-domaine voisin compromis.
+**Écarter.** Un GET qui ne fait que poser ou retirer un cookie de flux (retour OAuth, déconnexion par lien signé), une route appelée avec un jeton `Bearer` et non un cookie.
+
+## UPL-01 · Fichier reçu
+**Prouver.** Taille maximale, et à quel moment elle est vérifiée ? Le type vient-il de l'en-tête (que l'appelant écrit) ou des premiers octets ? Où est rangé le fichier, sous quel nom, et comment est-il resservi ?
+**Corriger.** Borner avant de lire en mémoire. Vérifier la signature (`%PDF-`, octets PNG ou JPEG). Régénérer le nom (`randomUUID()`). Resservir avec `Content-Disposition: attachment` et `X-Content-Type-Options: nosniff`, ou depuis un autre domaine. Un SVG ou un HTML envoyé puis affiché en ligne est un XSS stocké.
+**Écarter.** Un fichier qui n'est jamais resservi à un navigateur et dont la taille est bornée par la plateforme.
+
+## CFG-01 · En-têtes de sécurité et CSP
+**Prouver.** `scripts/entetes.py` sur le site en ligne : c'est la réponse réelle qui compte. Dans le code : où la CSP est-elle construite, et la production la reçoit-elle (un déploiement fait autrement peut la perdre) ?
+**Corriger.** `script-src 'self' 'nonce-…' 'strict-dynamic'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'` ou `'self'`. `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security` de six mois au moins.
+**Écarter.** `'unsafe-inline'` dans `style-src` est un durcissement, pas un écart. `'unsafe-eval'` limité au mode développement.
+
+## CFG-02 · CORS
+**Prouver.** `Access-Control-Allow-Origin: *` sur une réponse qui dépend de l'appelant ? Origine recopiée avec `Allow-Credentials: true` ?
+**Corriger.** Liste fermée d'origines, comparée exactement. Sans besoin d'appel depuis un autre site : aucun en-tête CORS.
+**Écarter.** `*` sur un document public par nature (métadonnées OAuth, flux, API publique sans cookie).
+
+## CFG-03 · Secret envoyé au navigateur
+Une variable `NEXT_PUBLIC_`, `VITE_` ou `EXPO_PUBLIC_` est copiée dans le code livré : tout visiteur la lit.
+**Prouver.** Que donne la clé : lire, écrire, payer ? Est-elle faite pour être publique ?
+**Corriger.** Renommer sans préfixe, appeler le service depuis le serveur, révoquer la clé exposée. Marquer les modules à secrets avec `import 'server-only'`.
+**Écarter.** Clé publiable (Stripe `pk_`, clé anonyme Supabase protégée par la RLS, clé de site d'un captcha, clé de carte restreinte par domaine).
+
+## ERR-01 · Erreur bavarde, journaux
+**Corriger.** Dehors : un code et un message générique. Dedans : `console.error('[zone]', e)`. Jamais dans un journal : mot de passe, jeton, cookie, en-tête `Authorization`, corps de requête entier.
+**Écarter.** Le message d'une erreur du domaine, écrite pour l'appelant (`if (e instanceof QuotaDepasse)`).
+
+## ERR-02 · Contrôle qui laisse passer, porte de développement
+**Prouver.** Dans chaque `catch` d'un contrôle : que se passe-t-il ensuite ? Pour chaque variable de contournement : quelles conditions la ferment en production, et sont-elles indépendantes de la variable elle-même ?
+**Corriger.** Refuser par défaut. Une porte de développement se ferme par plusieurs conditions que la production ne peut pas remplir (hôte local, base locale, absence de la variable de plateforme), jamais par `NODE_ENV` seul : une prévisualisation est en `production` et un conteneur mal réglé en `development`.
+
+## DEP-01 · Chaîne d'approvisionnement
+En 2025 et 2026, les paquets piégés ont été retirés du registre en quelques heures. Une attente de quelques jours avant d'installer une version neuve en évite l'essentiel.
+**Prouver.** Verrou suivi par git ? `npm ci` en intégration ? Un délai est-il réglé ? Des scripts d'installation tournent-ils ?
+**Corriger.** npm : `min-release-age=7` dans `.npmrc`. pnpm : `minimumReleaseAge: 10080` (minutes) dans `pnpm-workspace.yaml`. Yarn : `npmMinimalAgeGate`. Bun : `minimumReleaseAge` dans `bunfig.toml`. Dependabot : `cooldown`. Renovate : `minimumReleaseAge`. Puis `npm audit --omit=dev` à chaque contrôle.
+**Écarter.** `*` sur un paquet du même dépôt (workspace). Une mise à jour de sécurité urgente passe avant le délai : c'est l'exception à nommer.
+
+## DEP-02 · GitHub Actions
+**Prouver.** Pour chaque workflow : quel événement le lance, quel code il exécute, quels secrets il voit.
+**Corriger.** `pull_request` plutôt que `pull_request_target` ; si ce dernier est nécessaire, ne jamais récupérer ni lancer le code de la PR. `permissions: contents: read` en tête, élargi par job. Actions tierces épinglées par empreinte de commit complète. Un titre de PR, un nom de branche ou un message de commit passent par `env:`, jamais par `${{ }}` dans un `run`.
+**Écarter.** Les actions `actions/*` et `github/*` suivies par étiquette : durcissement.
+
+## OAU-01 · OAuth
+**Prouver.** Côté client : `state` créé, rangé, puis comparé au retour ? PKCE `S256` ? `nonce` vérifié dans le jeton d'identité ? Côté serveur d'autorisation : adresse de retour comparée exactement à celle enregistrée ? Code à usage unique, court, lié au client et au défi PKCE ? Jeton de rafraîchissement tourné à chaque usage pour un client public ?
+**Corriger.** Une bibliothèque tenue à jour (`openid-client`, `oauth4webapi`, `arctic`) plutôt qu'un flux écrit à la main. Comparaison `===` sur l'adresse de retour, schéma `https` ou boucle locale seulement.
+**Écarter.** Un tableau d'adresses enregistrées interrogé par `includes` : c'est une comparaison exacte.
+
+## IA-01 à IA-04 · Modèles, outils, MCP
+Voir `references/ia-mcp.md`.
+
+## Les règles et l'OWASP Top 10 de 2025
+
+| OWASP 2025 | Règles |
+|---|---|
+| A01 Contrôle d'accès défaillant (SSRF compris) | BASE-01, BASE-03, ATK-12, INJ-04, INJ-05, INJ-06, SES-02, CFG-02 |
+| A02 Mauvaise configuration | CFG-01, CFG-02, CFG-03, ATK-09, ATK-10 |
+| A03 Chaîne d'approvisionnement | DEP-01, DEP-02 |
+| A04 Défaillances cryptographiques | ATK-02, ATK-08, ATK-13, ATK-14, ATK-15, BASE-02 |
+| A05 Injection | INJ-01, INJ-02, INJ-03, ATK-16, ATK-17, ATK-18, IA-01, IA-02 |
+| A06 Conception non sûre | ATK-05, ATK-06, ATK-11, UPL-01, IA-04 |
+| A07 Défaillances d'authentification | ATK-03, ATK-04, ATK-20, SES-01, OAU-01, IA-03 |
+| A08 Intégrité du logiciel et des données | DEP-02, ATK-16, ATK-17 |
+| A09 Journalisation et alerte | ERR-01 |
+| A10 Mauvaise gestion des cas d'erreur | ERR-02, ATK-14 |
+
 ## Sources
 - Next.js, mise à jour de sécurité de décembre 2026 : https://nextjs.org/blog/december-2026-security-release
 - Supabase, vues et `security_invoker` : https://supabase.github.io/splinter/0010_security_definer_view
 - Microsoft, ne pas autoriser sur l'email : https://learn.microsoft.com/entra/identity-platform/migrate-off-email-claim-authorization
 - Okta, bcrypt et identifiants longs : https://trust.okta.com/security-advisories/okta-ad-ldap-delegated-authentication-username/
 - Vercel, en-têtes de requête : https://vercel.com/docs/headers/request-headers
+- OWASP Top 10 de 2025 : https://owasp.org/Top10/2025/
+- OWASP, aide-mémoire (SSRF, CSRF, envoi de fichiers, redirections) : https://cheatsheetseries.owasp.org/
+- Next.js, sécurité des données et des actions serveur : https://nextjs.org/docs/app/guides/data-security
+- GitHub, usage sûr des Actions : https://docs.github.com/en/actions/reference/security/secure-use et https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
+- MCP, sécurité de l'autorisation : https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations

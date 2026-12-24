@@ -8,6 +8,8 @@
 | Cache (ATK-10) | Une réponse n'est mise en cache que si l'app le demande | Ne pas le demander pour du personnel |
 | Crons (ATK-14) | Envoie `Authorization: Bearer <CRON_SECRET>` si la variable existe | Refuser quand elle manque |
 | Prévisualisations | Deployment Protection, à activer | Des variables de préproduction séparées |
+| HTTPS et HSTS (CFG-01) | Certificat, redirection vers `https` et en-tête HSTS posés par la plateforme | La CSP, `frame-ancestors`, `nosniff` et `Referrer-Policy` : dans `next.config` ou `vercel.json` |
+| Variables publiques (CFG-03) | Rien : une variable `NEXT_PUBLIC_` est copiée dans le code livré | Ne jamais y mettre un secret |
 
 À relire dans le projet, sans afficher de valeur : Deployment Protection, règles du pare-feu, présence des variables attendues (`CRON_SECRET`, `AUTH_URL` ou `NEXTAUTH_URL`), date du dernier déploiement (un correctif fusionné n'est pas forcément en ligne).
 
